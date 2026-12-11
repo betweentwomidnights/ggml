@@ -885,6 +885,7 @@ int ggml_metal_op_rms_norm_back(ggml_metal_op_t ctx, int idx) {
         /*.nbf1   =*/ { nb01, nb11 },
         /*.nbf2   =*/ { nb02, nb12 },
         /*.nbf3   =*/ { nb03, nb13 },
+        /*.scale  =*/ 0.0f,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_rms_norm_back(lib);

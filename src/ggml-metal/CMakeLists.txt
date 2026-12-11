@@ -189,6 +189,8 @@ else()
         list   (APPEND XC_FLAGS_BASE -std=${GGML_METAL_STD})
     endif()
 
+    file(MAKE_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+
     function(ggml_metal_compile_library name suffix)
         # Compile from the source tree so builds can reuse the .air files and
         # build another library alongside default.metallib independently.

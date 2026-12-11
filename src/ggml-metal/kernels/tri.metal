@@ -66,7 +66,3 @@ template [[host_name("kernel_tri_bf16_1")]] kernel kernel_tri_t kernel_tri<bfloa
 template [[host_name("kernel_tri_bf16_2")]] kernel kernel_tri_t kernel_tri<bfloat, 2>;
 template [[host_name("kernel_tri_bf16_3")]] kernel kernel_tri_t kernel_tri<bfloat, 3>;
 #endif
-
-// Causal mask: element i0 of row i1 becomes -INFINITY where i0 > n_past + i1,
-// and is copied from src0 otherwise, so in-place and out-of-place both work.
-// Matches ggml-cpu's diag_mask_f32.
