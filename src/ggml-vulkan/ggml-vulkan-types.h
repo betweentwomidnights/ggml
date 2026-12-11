@@ -292,7 +292,7 @@ struct vk_matmul_pipeline_key {
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
         return std::tie(type_a, type_b, mul_mat_id, f16acc, f32_operands, stream_k)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.f32_operands, stream_k);
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.f32_operands, o.stream_k);
     }
 };
 
