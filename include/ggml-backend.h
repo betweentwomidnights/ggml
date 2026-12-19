@@ -211,6 +211,37 @@ extern "C" {
 
     // Common functions that may be obtained using ggml_backend_reg_get_proc_address
 
+    // Optional direct-backend partition plans. Lookup "ggml_backend_get_graph_partition_v1".
+    // A missing interface or create returning NULL allows the caller to submit the whole graph.
+    typedef void * ggml_backend_graph_partition_t;
+    enum ggml_backend_graph_range_flags {
+        GGML_BACKEND_GRAPH_RANGE_DEFAULT = 0,
+        GGML_BACKEND_GRAPH_RANGE_DYNAMIC = 1, // submit every time, without replay
+    };
+    struct ggml_backend_graph_range {
+        int end; // exclusive node index, beginning at zero or the previous range's end
+        enum ggml_backend_graph_range_flags flags;
+    };
+
+    // Ranges must cover every node in order and cannot be empty. The backend copies the ranges.
+    // The caller owns the direct, pre-allocated graph, its tensors and backing buffers. Keep
+    // their identities, node order, connections and buffer addresses valid for the plan's
+    // lifetime. Only DYNAMIC ranges may change tensor layouts or operation parameters, within
+    // the original allocations. Consumers of mutable views must also belong to DYNAMIC ranges.
+    // Tensor contents can change in any range. A range boundary can prevent fusion across it.
+    // The backend can run the whole graph directly when replay is unavailable. Compute enqueues
+    // work in order on the backend and can fail after submission; do not resubmit on error.
+    // Use plans serially on their backend. Synchronize before editing tensor descriptors or
+    // freeing the plan. Free and recreate the plan when rebuilding the graph or reallocating its
+    // tensors. Free the plan before releasing its graph, buffers or backend.
+    struct ggml_backend_graph_partition_i {
+        ggml_backend_graph_partition_t (*create)(ggml_backend_t backend, struct ggml_cgraph * graph,
+                const struct ggml_backend_graph_range * ranges, size_t n_ranges);
+        enum ggml_status (*compute_async)(ggml_backend_graph_partition_t plan);
+        void (*free)(ggml_backend_graph_partition_t plan);
+    };
+    typedef const struct ggml_backend_graph_partition_i * (*ggml_backend_get_graph_partition_v1_t)(void);
+
     // Context management and operations for faster communication between backends, used for tensor parallelism (meta backend)
     typedef void * (*ggml_backend_comm_init_t)(ggml_backend_t * backends, size_t n_backends);
 
