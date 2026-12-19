@@ -3161,11 +3161,8 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     return cgraph->nodes[0];
 }
 
-static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
+static bool ggml_cuda_graph_update_required(ggml_cuda_graph * graph, ggml_cgraph * cgraph) {
     bool res = false;
-
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
@@ -3556,17 +3553,24 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
-static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+enum class ggml_cuda_graph_execution { direct, capture, recapture, replay };
+
+static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph,
+        const void * graph_key, ggml_cuda_graph_execution * execution) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
-    const void * graph_key = nullptr;
+    if (execution) {
+        *execution = ggml_cuda_graph_execution::direct;
+    }
 
 #ifdef USE_CUDA_GRAPH
-    graph_key = ggml_cuda_graph_get_key(cgraph);
+    if (!graph_key) {
+        graph_key = ggml_cuda_graph_get_key(cgraph);
+    }
 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
@@ -3576,7 +3580,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            const bool properties_changed = ggml_cuda_graph_update_required(graph, cgraph);
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
@@ -3606,6 +3610,16 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (use_cuda_graph && execution) {
+        if (!cuda_graph_update_required) {
+            *execution = ggml_cuda_graph_execution::replay;
+        } else {
+#ifdef USE_CUDA_GRAPH
+            const bool previously_captured = !cuda_ctx->cuda_graph(graph_key)->instances.empty();
+            *execution = previously_captured ? ggml_cuda_graph_execution::recapture : ggml_cuda_graph_execution::capture;
+#endif
+        }
+    }
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -3620,6 +3634,118 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     return GGML_STATUS_SUCCESS;
 }
+
+static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    return ggml_backend_cuda_graph_compute_impl(backend, cgraph, nullptr, nullptr);
+}
+
+#ifdef USE_CUDA_GRAPH
+struct ggml_cuda_partition {
+    ggml_backend_t backend;
+    ggml_cgraph * graph;
+    // Range addresses are private cache keys, disjoint from whole-graph node keys.
+    std::vector<ggml_backend_graph_range> ranges;
+    uint64_t direct = 0, dynamic = 0, captures = 0, recaptures = 0, replays = 0;
+};
+
+static ggml_backend_graph_partition_t ggml_cuda_partition_create(ggml_backend_t backend, ggml_cgraph * graph,
+        const ggml_backend_graph_range * ranges, size_t n_ranges) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !graph || !ranges || !n_ranges ||
+            n_ranges > (size_t) graph->n_nodes) {
+        return nullptr;
+    }
+    int begin = 0;
+    for (size_t i = 0; i < n_ranges; ++i) {
+        const auto & range = ranges[i];
+        if (range.end <= begin || range.end > graph->n_nodes ||
+                (range.flags != GGML_BACKEND_GRAPH_RANGE_DEFAULT && range.flags != GGML_BACKEND_GRAPH_RANGE_DYNAMIC)) {
+            return nullptr;
+        }
+        begin = range.end;
+    }
+    if (begin != graph->n_nodes) {
+        return nullptr;
+    }
+    return new ggml_cuda_partition{backend, graph, {ranges, ranges + n_ranges}};
+}
+
+static enum ggml_status ggml_cuda_partition_compute(ggml_backend_graph_partition_t handle) {
+    auto & plan = *static_cast<ggml_cuda_partition *>(handle);
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(plan.backend->context);
+    ggml_cuda_set_device(ctx->device);
+    static const bool stats = ggml_cuda_env_flag("GGML_CUDA_PARTITION_STATS");
+    // Take the whole-graph fallback before submitting any range. Keep the existing
+    // fusion boundaries when capture is disabled or a scheduler configured this stream.
+    if (!ggml_cuda_graph{}.is_enabled() ||
+            (ggml_cuda_info().devices[ctx->device].cc < GGML_CUDA_CC_VOLTA && !ggml_cuda_graph_pre_volta_enabled()) ||
+            !ctx->stream_context().concurrent_events.empty()) {
+        ggml_cuda_graph_evaluate_and_capture(ctx, plan.graph, false, false, nullptr);
+        if (stats) {
+            ++plan.direct;
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    int begin = 0;
+    for (const auto & range : plan.ranges) {
+        // Keep the parent's use counts so fusion still sees consumers outside this range.
+        ggml_cgraph view = *plan.graph;
+        view.nodes += begin;
+        view.n_nodes = range.end - begin;
+        view.uid = 0; // compare the actual tensor properties before each replay
+        begin = range.end;
+
+        if (range.flags == GGML_BACKEND_GRAPH_RANGE_DYNAMIC) {
+            ggml_cuda_graph_evaluate_and_capture(ctx, &view, false, false, nullptr);
+            if (stats) {
+                ++plan.dynamic;
+            }
+            continue;
+        }
+        ggml_cuda_graph_execution execution;
+        const auto status = ggml_backend_cuda_graph_compute_impl(plan.backend, &view, &range, stats ? &execution : nullptr);
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
+        }
+        if (stats) {
+            switch (execution) {
+                case ggml_cuda_graph_execution::direct:    ++plan.direct; break;
+                case ggml_cuda_graph_execution::capture:   ++plan.captures; break;
+                case ggml_cuda_graph_execution::recapture: ++plan.recaptures; break;
+                case ggml_cuda_graph_execution::replay:    ++plan.replays; break;
+            }
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static void ggml_cuda_partition_free(ggml_backend_graph_partition_t handle) {
+    auto * plan = static_cast<ggml_cuda_partition *>(handle);
+    if (!plan) {
+        return;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(plan->backend->context);
+    ggml_cuda_set_device(ctx->device);
+    for (const auto & range : plan->ranges) {
+        ctx->cuda_graphs.erase(&range);
+    }
+    static const bool stats = ggml_cuda_env_flag("GGML_CUDA_PARTITION_STATS");
+    if (stats) {
+        GGML_LOG_INFO("CUDA partitions: direct=%llu dynamic=%llu captures=%llu recaptures=%llu replays=%llu\n",
+                (unsigned long long) plan->direct, (unsigned long long) plan->dynamic,
+                (unsigned long long) plan->captures, (unsigned long long) plan->recaptures,
+                (unsigned long long) plan->replays);
+    }
+    delete plan;
+}
+
+static const ggml_backend_graph_partition_i * ggml_cuda_get_graph_partition_v1() {
+    static const ggml_backend_graph_partition_i api = {
+        ggml_cuda_partition_create, ggml_cuda_partition_compute, ggml_cuda_partition_free,
+    };
+    return &api;
+}
+#endif
 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
@@ -4912,6 +5038,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
     }
+#ifdef USE_CUDA_GRAPH
+    if (strcmp(name, "ggml_backend_get_graph_partition_v1") == 0) {
+        return (void *)ggml_cuda_get_graph_partition_v1;
+    }
+#endif
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }

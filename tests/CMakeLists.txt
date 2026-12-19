@@ -8,6 +8,15 @@ add_test(NAME test-mul-mat-f32-source COMMAND $<TARGET_FILE:test-mul-mat-f32-sou
 set_tests_properties(test-mul-mat-f32-source PROPERTIES
     SKIP_RETURN_CODE 77 ENVIRONMENT "GGML_CUDA_TF32=0;GGML_CUDA_CUBLAS_COMPUTE_TYPE=auto")
 
+if (GGML_CUDA AND GGML_CUDA_GRAPHS)
+    add_executable(test-cuda-graph-partitions test-cuda-graph-partitions.cpp)
+    target_link_libraries(test-cuda-graph-partitions PRIVATE ggml)
+    add_test(NAME test-cuda-graph-partitions COMMAND $<TARGET_FILE:test-cuda-graph-partitions>)
+    add_test(NAME test-cuda-graph-partitions-direct COMMAND $<TARGET_FILE:test-cuda-graph-partitions>)
+    set_tests_properties(test-cuda-graph-partitions test-cuda-graph-partitions-direct PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(test-cuda-graph-partitions-direct PROPERTIES ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1")
+endif()
+
 if (GGML_VULKAN)
     add_executable(test-vulkan-out-prod test-vulkan-out-prod.cpp)
     target_link_libraries(test-vulkan-out-prod PRIVATE ggml)
