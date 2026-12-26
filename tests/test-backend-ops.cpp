@@ -14779,6 +14779,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                               64, 16, 32, {1, 1}, {1, 1}, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32,
                                               64, 16, 32, {1, 1}, {1, 1}, true));
+    // A one-output projection makes that gradient a single row (k == 1), where the transpose does not
+    // show in the strides. Cover the single, strided-batch and pointer-batch GEMMs.
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (bool trans_b : {false, true}) {
+            test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 64, 98, 1, {1, 1}, {1, 1}, trans_b));
+            test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 64, 98, 1, {3, 1}, {1, 1}, trans_b));
+            if (type_a == GGML_TYPE_F32) {   // the CPU reference broadcasts F32 only
+                test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 64, 98, 1, {1, 1}, {3, 2}, trans_b));
+            }
+            // One column, and one row by one column.
+            test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 64, 1, 32, {1, 1}, {1, 1}, trans_b));
+            test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 64, 1,  1, {1, 1}, {1, 1}, trans_b));
+        }
+    }
     // Exercise partial M/N/K tiles in both supported src0 precisions.
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                               65, 17, 23, {1, 1}, {1, 1}));
